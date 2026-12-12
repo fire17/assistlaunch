@@ -17,6 +17,8 @@ data class Assistant(
     val source: String,          // "catalog", "ASSIST", "VoiceInteractionService" (comma-joined)
     val routes: List<Route>,
     var isDefault: Boolean = false,
+    /** Package that can hold the ASSISTANT role (has a VoiceInteractionService or an ASSIST activity), or null. */
+    val rolePkg: String? = null,
 )
 
 /**
@@ -58,7 +60,10 @@ object AssistantRepository {
                 if (iconPkg in visPkgs) add("VoiceInteractionService")
             }.joinToString(", ")
             val id = "cat:" + e.name
-            out[id] = Assistant(id, e.name, iconPkg, icon(pm, iconPkg), src, routes)
+            // Gemini's role holder is the Google app (shizukuPkg), not the Gemini app: prefer a VIS package.
+            val cands = listOfNotNull(e.pkg, e.shizukuPkg).filter { installed(it) }
+            val rolePkg = cands.firstOrNull { it in visPkgs } ?: cands.firstOrNull { assistActs.containsKey(it) }
+            out[id] = Assistant(id, e.name, iconPkg, icon(pm, iconPkg), src, routes, rolePkg = rolePkg)
         }
 
         val covered = out.values.map { it.pkg }.toMutableSet()
@@ -80,7 +85,7 @@ object AssistantRepository {
                 if (pkg in visPkgs) add("VoiceInteractionService")
             }.joinToString(", ")
             val id = "pkg:$pkg"
-            out[id] = Assistant(id, label(pm, pkg), pkg, icon(pm, pkg), src, routes)
+            out[id] = Assistant(id, label(pm, pkg), pkg, icon(pm, pkg), src, routes, rolePkg = pkg)
         }
         return out.values.sortedBy { it.name.lowercase() }
     }
@@ -123,10 +128,6 @@ object AssistantRepository {
         return null to log.toString()
     }
 
-    /** v2 placeholder: switching the default assistant is intentionally NOT implemented in v1. */
-    @Suppress("UNUSED_PARAMETER")
-    fun setDefault(ctx: Context, pkg: String): Nothing =
-        throw UnsupportedOperationException("Changing the default assistant comes in a later version")
 }
 
 object Launcher {

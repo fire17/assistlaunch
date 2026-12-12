@@ -13,6 +13,8 @@ import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import android.widget.BaseAdapter
+import android.widget.Button
+import android.widget.ScrollView
 import android.widget.ImageView
 import android.widget.ListView
 import android.widget.TextView
@@ -32,6 +34,8 @@ class MainActivity : Activity() {
     private lateinit var list: ListView
     private var items: List<Assistant> = emptyList()
     private var askedPermission = false
+    private lateinit var logText: TextView
+    private lateinit var logScroll: ScrollView
 
     private val binderReceived = Shizuku.OnBinderReceivedListener { main.post { refreshShizuku(askIfNeeded = true) } }
     private val binderDead = Shizuku.OnBinderDeadListener { main.post { refreshShizuku(askIfNeeded = false) } }
@@ -51,9 +55,20 @@ class MainActivity : Activity() {
         defaultLine = findViewById(R.id.defaultLine)
         list = findViewById(R.id.list)
         list.adapter = adapter
-        list.setOnItemClickListener { _, _, pos, _ -> launch(items[pos]) }
+        list.setOnItemClickListener { _, _, pos, _ -> switchTo(items[pos]) }
         list.setOnItemLongClickListener { _, _, pos, _ -> showMenu(items[pos]); true }
         status.setOnClickListener { refreshShizuku(askIfNeeded = true) }
+        logText = findViewById(R.id.logText)
+        logScroll = findViewById(R.id.logScroll)
+        findViewById<Button>(R.id.toggleLog).setOnClickListener {
+            val show = logScroll.visibility != View.VISIBLE
+            logScroll.visibility = if (show) View.VISIBLE else View.GONE
+            list.visibility = if (show) View.GONE else View.VISIBLE
+            if (show) refreshLog()
+        }
+        logText.setOnLongClickListener { AppLog.clear(this); true }
+        findViewById<Button>(R.id.triggerCurrent).setOnClickListener { runSwitch("Trigger current default") { AssistSwitch.triggerCurrent(this) } }
+        AppLog.listener = { main.post { if (logScroll.visibility == View.VISIBLE) refreshLog() } }
 
         Shizuku.addBinderReceivedListenerSticky(binderReceived)
         Shizuku.addBinderDeadListener(binderDead)
@@ -68,6 +83,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        AppLog.listener = null
         Shizuku.removeBinderReceivedListener(binderReceived)
         Shizuku.removeBinderDeadListener(binderDead)
         Shizuku.removeRequestPermissionResultListener(permissionResult)
@@ -94,14 +110,51 @@ class MainActivity : Activity() {
             ShizukuState.NOT_RUNNING -> "⚠ Shizuku is not running. Open the Shizuku app and start it, then tap here."
             ShizukuState.PERMISSION_NEEDED -> "Shizuku is running. Tap here to grant permission."
             ShizukuState.DENIED -> "⚠ Shizuku permission denied. Allow Assistant Launcher in the Shizuku app, then tap here."
-            ShizukuState.READY -> "✓ Shizuku ready (shell). ${items.size} assistants. Tap to launch, long-press for more."
+            ShizukuState.READY -> "✓ Shizuku ready (shell). ${items.size} assistants. Tap = use as the assistant (temporary default switch). Long-press = open app / more."
         }
         if (st == ShizukuState.PERMISSION_NEEDED && (askIfNeeded || !askedPermission)) {
             askedPermission = true
             runCatching { Shizuku.requestPermission(Shell.PERMISSION_REQUEST_CODE) }
                 .onFailure { toast("Shizuku permission request failed: ${it.message}") }
         }
-        if (st == ShizukuState.READY) readDefault() else defaultLine.text = "Default assistant: (needs Shizuku to read)"
+        if (st == ShizukuState.READY) {
+            // Crash safety: if an earlier switch never restored, put the old default back first.
+            if (AssistSwitch.hasPending(this) && !AssistSwitch.isBusy) runSwitch("Restore pending default") {
+                AssistSwitch.restoreOnStart(this) ?: AssistSwitch.Result(true, "nothing pending or a switch is running")
+            } else readDefault()
+        } else defaultLine.text = "Default assistant: (needs Shizuku to read)"
+    }
+
+    /** Tap: act as if [a] were the default assistant (temporary role switch -> system assist -> restore). */
+    private fun switchTo(a: Assistant) {
+        if (Shell.state(this) != ShizukuState.READY) {
+            toast("Needs Shizuku. Long-press → Open app works without it.")
+            return
+        }
+        val role = a.rolePkg
+        if (role == null) {
+            toast("${a.name} can't be a system assistant (no VoiceInteractionService / ASSIST activity). Long-press → Open app.")
+            return
+        }
+        toast("${a.name}: switching default…")
+        runSwitch(a.name) { AssistSwitch.switchAndTrigger(this, role, a.name) }
+    }
+
+    private fun runSwitch(what: String, block: () -> AssistSwitch.Result) {
+        Thread {
+            val r = runCatching(block).getOrElse { AssistSwitch.Result(false, it.toString()) }
+            AppLog.add(this, "$what: ${if (r.ok) "OK" else "FAILED"}: ${r.message}")
+            main.post {
+                toast("$what: ${if (r.ok) "✓" else "✗"} ${r.message}" +
+                    if (AssistSwitch.hasPending(this)) "\n⚠ OLD DEFAULT NOT RESTORED (see Log)" else "")
+                readDefault()
+            }
+        }.start()
+    }
+
+    private fun refreshLog() {
+        logText.text = AppLog.read(this).ifBlank { "(log is empty; long-press to clear)" }
+        logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
     }
 
     private fun readDefault() {
@@ -109,7 +162,7 @@ class MainActivity : Activity() {
             val (pkg, raw) = runCatching { AssistantRepository.readDefault(this) }
                 .getOrElse { null to "error: ${it.message}" }
             main.post {
-                items.forEach { it.isDefault = pkg != null && it.pkg == pkg }
+                items.forEach { it.isDefault = pkg != null && (it.pkg == pkg || it.rolePkg == pkg) }
                 val name = items.firstOrNull { it.isDefault }?.name ?: pkg
                 defaultLine.text = if (name != null) "Default assistant: $name" else "Default assistant: none ($raw)"
                 adapter.notifyDataSetChanged()
@@ -138,7 +191,7 @@ class MainActivity : Activity() {
     }
 
     private fun showMenu(a: Assistant) {
-        val opts = arrayOf("Launch", "Add to home screen", "Details")
+        val opts = arrayOf("Open app", "Add to home screen (opens app)", "Details")
         AlertDialog.Builder(this)
             .setTitle(a.name)
             .setItems(opts) { _, which ->
@@ -148,7 +201,7 @@ class MainActivity : Activity() {
                     2 -> AlertDialog.Builder(this)
                         .setTitle(a.name)
                         .setMessage(
-                            "Package: ${a.pkg}\nFound via: ${a.source}\nDefault: ${if (a.isDefault) "yes" else "no"}\n\n" +
+                            "Package: ${a.pkg}\nAssistant-role package: ${a.rolePkg ?: "(none: can't be the system assistant)"}\nFound via: ${a.source}\nDefault: ${if (a.isDefault) "yes" else "no"}\n\n" +
                                 "Launch routes, tried in order:\n" +
                                 a.routes.joinToString("\n") { "• " + it.label + ": " + (it.amArgs?.joinToString(" ") ?: it.intent?.component?.flattenToShortString() ?: it.intent?.action ?: "") }
                         )
