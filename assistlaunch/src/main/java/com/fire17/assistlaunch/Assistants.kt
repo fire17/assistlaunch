@@ -28,6 +28,7 @@ data class Assistant(
  */
 object AssistantRepository {
     const val VIS_ACTION = "android.service.voice.VoiceInteractionService"
+    const val CIRCLE_ID = "special:circle-to-search"
 
     fun load(ctx: Context): List<Assistant> {
         val pm = ctx.packageManager
@@ -86,6 +87,12 @@ object AssistantRepository {
             }.joinToString(", ")
             val id = "pkg:$pkg"
             out[id] = Assistant(id, label(pm, pkg), pkg, icon(pm, pkg), src, routes, rolePkg = pkg)
+        }
+        // v6: "Google Circle to Search" (Lens): long-press HOME, no role switch (AssistSwitch.requestCircle).
+        val gsa = "com.google.android.googlequicksearchbox"
+        if (installed(gsa)) {
+            out[CIRCLE_ID] = Assistant(CIRCLE_ID, "Google Circle to Search", gsa, icon(pm, gsa), "long-press HOME (no role switch)",
+                listOf(Route("long-press HOME (Shizuku)", true, null, AssistSwitch.CIRCLE_ARGV)), rolePkg = null)
         }
         return out.values.sortedBy { it.name.lowercase() }
     }

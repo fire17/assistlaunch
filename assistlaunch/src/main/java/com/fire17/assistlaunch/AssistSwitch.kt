@@ -45,12 +45,15 @@ object AssistSwitch {
     // v5 (live on Tami's Fold6, One UI / Android 15): KEYCODE_ASSIST is the one that works (Claude, ChatGPT shown).
     // longpress HOME opened Google Lens, VOICE_ASSIST (intent + key) did nothing, `am start ASSIST` left the
     // system app chooser on screen -> dropped. The rest stay only as later fallbacks for other devices.
+    // v6 (Tami 18:11): NO stray screens, ever. KEYCODE_ASSIST worked for every assistant on his Fold6 (Alexa,
+    // ChatGPT, Claude, Gemini, Google, Genie; shown 0.65-1.8 s). KEYCODE_VOICE_ASSIST is the single fallback (it opened
+    // nothing before, so it is harmless). longpress HOME (Google Lens) and `am start VOICE_ASSIST` are NOT triggers any
+    // more; long-press HOME is its own list entry, "Google Circle to Search" ([requestCircle]).
     private val TRIGGERS: List<Pair<String, Array<String>>> = listOf(
         "KEYCODE_ASSIST" to arrayOf("input", "keyevent", "KEYCODE_ASSIST"),
         "KEYCODE_VOICE_ASSIST" to arrayOf("input", "keyevent", "KEYCODE_VOICE_ASSIST"),
-        "am VOICE_ASSIST" to arrayOf("am", "start", "-a", "android.intent.action.VOICE_ASSIST", "-f", "0x10000000"),
-        "longpress HOME" to arrayOf("input", "keyevent", "--longpress", "3"),
     )
+    val CIRCLE_ARGV = listOf("input", "keyevent", "--longpress", "3")
 
     /** One request = one tap. target null = "just restore the home default" (app start). */
     private class Req(val target: String?, val label: String, val gen: Int, val done: (Result) -> Unit)
@@ -132,6 +135,14 @@ object AssistSwitch {
     }
 
     private const val HOME = "\u0000home"
+    private const val CIRCLE = "\u0000circle"
+
+    /**
+     * "Google Circle to Search" (Lens, select on screen): long-press HOME with NO role switch. Independent of the
+     * default assistant (it opened Lens while Claude held the role, v4 log). Same worker, so it also preempts / is
+     * preempted by taps, and if an earlier tap left a temporary assistant in place it still restores the home default.
+     */
+    fun requestCircle(ctx: Context, done: (Result) -> Unit) = submit(ctx, CIRCLE, "Google Circle to Search", done)
 
     private fun drain(ctx: Context) {
         val r = slot.getAndSet(null) ?: return
@@ -140,9 +151,42 @@ object AssistSwitch {
         t0 = System.currentTimeMillis()
         if (!migrated) { migrated = true; prefs(ctx).edit().remove("restore_closes").apply() } // v4 false-learning flag
         val res = try {
-            if (r.target == null) restoreJob(ctx, r.gen) else job(ctx, r.gen, r.target, r.label)
+            when (r.target) {
+                null -> restoreJob(ctx, r.gen)
+                CIRCLE -> circleJob(ctx, r.gen)
+                else -> job(ctx, r.gen, r.target, r.label)
+            }
         } catch (t: Throwable) { Result(false, t.toString()) } finally { running.set(false) }
         r.done(res)
+    }
+
+    private fun circleJob(ctx: Context, my: Int): Result {
+        log(ctx, "=== tap #$my Google Circle to Search (long-press HOME, no role switch)")
+        var preempted = false
+        try {
+            val before = topActivity(ctx)
+            val r = sh(ctx, *CIRCLE_ARGV.toTypedArray())
+            log(ctx, "+${ms()}ms trigger longpress HOME: exit ${r.code}" + (if (r.output.isNotBlank()) " ${r.output.lines().first().take(160)}" else ""))
+            if (r.code != 0) return Result(false, "Circle to Search: long-press HOME failed (${r.code}): ${r.output.take(160)}")
+            val end = System.currentTimeMillis() + CHECK_MS
+            var top = before
+            while (System.currentTimeMillis() < end) {
+                top = topActivity(ctx)
+                if (top != before) { log(ctx, "+${ms()}ms SHOWN: top activity now $top"); return Result(true, "Circle to Search opened") }
+                nap(my, POLL_MS)
+            }
+            log(ctx, "+${ms()}ms no new top activity in ${CHECK_MS}ms (Lens may be an overlay); top '$top'")
+            return Result(true, "Circle to Search: long-press HOME sent (no new screen detected; it may be an overlay)")
+        } catch (p: Preempted) {
+            preempted = true
+            log(ctx, "+${ms()}ms cancelled by a newer tap"); return Result(true, "replaced by a newer tap")
+        } finally {
+            // A preempted earlier tap may have left a temporary assistant in place: always end on the home default.
+            if (!preempted && hasPending(ctx)) {
+                val r = try { restoreHome(ctx, my) } catch (p: Preempted) { null } catch (t: Throwable) { Result(false, "restore threw $t") }
+                if (r != null) log(ctx, "=== done +${ms()}ms: restore ${if (r.ok) "OK" else "FAILED"}: ${r.message}")
+            } else if (!preempted) log(ctx, "=== done +${ms()}ms")
+        }
     }
 
     private fun restoreJob(ctx: Context, my: Int): Result {

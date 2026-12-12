@@ -189,6 +189,10 @@ class MainActivity : Activity() {
             toast("Needs Shizuku. Long-press → Open app works without it.")
             return
         }
+        if (a.id == AssistantRepository.CIRCLE_ID) {
+            AssistSwitch.requestCircle(this) { r -> report(a.name, r) }
+            return
+        }
         val role = a.rolePkg
         if (role == null) {
             toast("${a.name} can't be a system assistant (no VoiceInteractionService / ASSIST activity). Long-press → Open app.")
@@ -245,7 +249,7 @@ class MainActivity : Activity() {
             val home = runCatching { AssistSwitch.ensureHome(this) }.getOrNull()
             val (pkg, _) = runCatching { AssistantRepository.readDefault(this) }.getOrElse { null to "" }
             main.post {
-                items.forEach { it.isDefault = home != null && home.isNotEmpty() && (it.pkg == home || it.rolePkg == home) }
+                items.forEach { it.isDefault = it.id != AssistantRepository.CIRCLE_ID && home != null && home.isNotEmpty() && (it.pkg == home || it.rolePkg == home) }
                 val hn = when {
                     home == null -> "(unknown)"
                     home.isEmpty() -> "None"
