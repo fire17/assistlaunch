@@ -241,6 +241,14 @@ object AssistSwitch {
                 return Result(false, "$label did NOT appear: no trigger opened it on this phone (see Log).")
             }
             shownVia = via
+            // v7 (Tami 18:16: "Google and ChatGPT ... disappeared after they opened"): a real VoiceInteractionSession
+            // (Google/Gemini, ChatGPT) belongs to the CURRENT role holder, so restoring the role kills it. Activity-based
+            // assistants (Claude's AppOnlyAssistantOverlay, Alexa) survive the restore. Deterministic, no learning.
+            if (mustRestore && sig != null && !sig.startsWith("activity")) {
+                log(ctx, "+${ms()}ms restore: after session closes (shown via $sig)")
+                val out = awaitClose(ctx, my, target, sig, baselineTop, isVis)
+                log(ctx, "+${ms()}ms session wait ended: $out")
+            } else if (mustRestore) log(ctx, "+${ms()}ms restore: immediate (activity)")
             return Result(true, "$label opened (via $via)")
         } catch (p: Preempted) {
             preempted = true
@@ -425,17 +433,23 @@ object AssistSwitch {
     private fun topActivity(ctx: Context): String =
         sh(ctx, "sh", "-c", "dumpsys activity activities | grep -m1 -E 'topResumedActivity|mResumedActivity'").output.trim().take(200)
 
-    /** After a session was seen: wait while any signal holds (cap 60 s). A newer tap preempts this wait. */
-    private fun awaitClose(ctx: Context, my: Int, target: String, firstSig: String, baselineTop: String): Outcome {
+    private const val CLOSE_POLL_MS = 150L
+    private const val CLOSE_CAP_MS = 10 * 60_000L
+
+    /**
+     * v7: the session was shown via voice interaction. Wait (poll [CLOSE_POLL_MS]) until no session signal remains,
+     * cap [CLOSE_CAP_MS]; a newer tap preempts via [nap]. Then the caller restores at once.
+     */
+    private fun awaitClose(ctx: Context, my: Int, target: String, firstSig: String, baselineTop: String, isVis: Boolean): Outcome {
         val start = System.currentTimeMillis()
         var lastSig = firstSig
         while (true) {
             val el = System.currentTimeMillis() - start
-            val (sig, detail) = sessionSignal(ctx, target, isVisNow(ctx, target), baselineTop)
+            val (sig, detail) = sessionSignal(ctx, target, isVis, baselineTop)
             if (sig == null) { log(ctx, "+${ms()}ms session closed (${el}ms open; last via $lastSig) $detail"); return Outcome.SHOWN }
             if (sig != lastSig) { log(ctx, "+${ms()}ms still open via $sig"); lastSig = sig }
-            if (el > SESSION_CAP_MS) { log(ctx, "+${ms()}ms still open at the ${SESSION_CAP_MS / 1000}s cap: restoring (this closes it)"); return Outcome.CAP }
-            nap(my, 300)
+            if (el > CLOSE_CAP_MS) { log(ctx, "+${ms()}ms still open at the ${CLOSE_CAP_MS / 60_000} min cap: restoring (this closes it)"); return Outcome.CAP }
+            nap(my, CLOSE_POLL_MS)
         }
     }
 
