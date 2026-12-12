@@ -160,33 +160,71 @@ object AssistSwitch {
         r.done(res)
     }
 
+    private const val GSA = "com.google.android.googlequicksearchbox"
+    private const val CIRCLE_WAIT_MS = 1_200L
+
+    /**
+     * v9 (Tami 18:27 "sometimes Google works, sometimes it doesn't"): Lens runs inside the Google app process. Restoring
+     * the role away from the Google app (after a Google/Gemini temp switch) can kill that process, so Lens died right
+     * after appearing. Now: restore FIRST (verified), wait 300 ms, THEN long-press HOME; no restore after Lens is up.
+     * If a Lens/Google activity is already on top, BACK first (+250 ms): a long-press is swallowed while Lens is open.
+ * If nothing new shows within 1.2 s, the long-press is sent once more (covers the first-tap miss).
+     */
     private fun circleJob(ctx: Context, my: Int): Result {
         log(ctx, "=== tap #$my Google Circle to Search (long-press HOME, no role switch)")
-        var preempted = false
         try {
-            val before = topActivity(ctx)
-            val r = sh(ctx, *CIRCLE_ARGV.toTypedArray())
-            log(ctx, "+${ms()}ms trigger longpress HOME: exit ${r.code}" + (if (r.output.isNotBlank()) " ${r.output.lines().first().take(160)}" else ""))
-            if (r.code != 0) return Result(false, "Circle to Search: long-press HOME failed (${r.code}): ${r.output.take(160)}")
-            val end = System.currentTimeMillis() + CHECK_MS
-            var top = before
-            while (System.currentTimeMillis() < end) {
-                top = topActivity(ctx)
-                if (top != before) { log(ctx, "+${ms()}ms SHOWN: top activity now $top"); return Result(true, "Circle to Search opened") }
-                nap(my, POLL_MS)
+            if (hasPending(ctx)) {
+                log(ctx, "+${ms()}ms a temporary assistant is still in place: restoring the home default FIRST")
+                val r = restoreHome(ctx, my)
+                log(ctx, "+${ms()}ms restore before Lens: ${if (r.ok) "OK" else "FAILED"}: ${r.message}")
+                nap(my, 300)
             }
-            log(ctx, "+${ms()}ms no new top activity in ${CHECK_MS}ms (Lens may be an overlay); top '$top'")
-            return Result(true, "Circle to Search: long-press HOME sent (no new screen detected; it may be an overlay)")
+            for (attempt in 1..2) {
+                checkGen(my)
+                var before = topActivity(ctx)
+                // v9 (tap #13 miss): a long-press is swallowed while the previous Lens is still open/closing.
+                // If a Google app activity (Lens) is on top, close it first with BACK.
+                if (before.contains("$GSA/")) {
+                    val b = sh(ctx, "input", "keyevent", "4")
+                    log(ctx, "+${ms()}ms Google activity already on top ($before): BACK exit ${b.code}, waiting 250 ms")
+                    nap(my, 250)
+                    before = topActivity(ctx)
+                }
+                val r = sh(ctx, *CIRCLE_ARGV.toTypedArray())
+                log(ctx, "+${ms()}ms long-press HOME attempt $attempt: exit ${r.code}" +
+                    (if (r.output.isNotBlank()) " ${r.output.lines().first().take(160)}" else ""))
+                if (r.code != 0) return Result(false, "Circle to Search: long-press HOME failed (${r.code}): ${r.output.take(160)}")
+                val end = System.currentTimeMillis() + CIRCLE_WAIT_MS
+                var top = before
+                while (System.currentTimeMillis() < end) {
+                    top = topActivity(ctx)
+                    if (top != before) { log(ctx, "+${ms()}ms SHOWN (attempt $attempt): top activity now $top"); return Result(true, "Circle to Search opened") }
+                    nap(my, POLL_MS)
+                }
+                log(ctx, "+${ms()}ms attempt $attempt: no new top activity in ${CIRCLE_WAIT_MS}ms; top '$top'")
+            }
+            return Result(false, "Circle to Search did not appear after 2 long-presses (see Log)")
         } catch (p: Preempted) {
-            preempted = true
             log(ctx, "+${ms()}ms cancelled by a newer tap"); return Result(true, "replaced by a newer tap")
         } finally {
-            // A preempted earlier tap may have left a temporary assistant in place: always end on the home default.
-            if (!preempted && hasPending(ctx)) {
-                val r = try { restoreHome(ctx, my) } catch (p: Preempted) { null } catch (t: Throwable) { Result(false, "restore threw $t") }
-                if (r != null) log(ctx, "=== done +${ms()}ms: restore ${if (r.ok) "OK" else "FAILED"}: ${r.message}")
-            } else if (!preempted) log(ctx, "=== done +${ms()}ms")
+            log(ctx, "=== done +${ms()}ms")
         }
+    }
+
+    /**
+     * v9: never restore while ANY Google app activity is on top (Lens / Gemini / Google run in that process and a role
+     * change away from it can kill it). Waits (150 ms poll, 10 min cap, preemptable) until it leaves the top.
+     */
+    private fun waitGoogleNotTop(ctx: Context, my: Int) {
+        val start = System.currentTimeMillis()
+        var top = topActivity(ctx)
+        if (!top.contains("$GSA/")) return
+        log(ctx, "+${ms()}ms restore held: a Google app activity is on top ($top)")
+        while (top.contains("$GSA/") && System.currentTimeMillis() - start < CLOSE_CAP_MS) {
+            nap(my, CLOSE_POLL_MS)
+            top = topActivity(ctx)
+        }
+        log(ctx, "+${ms()}ms Google app left the top after ${System.currentTimeMillis() - start}ms (top '$top'): restoring")
     }
 
     private fun restoreJob(ctx: Context, my: Int): Result {
@@ -260,7 +298,7 @@ object AssistSwitch {
         } finally {
             if (!preempted && mustRestore) {
                 val wasShown = shownVia != null
-                val r = try { restoreHome(ctx, my) } catch (p: Preempted) {
+                val r = try { waitGoogleNotTop(ctx, my); restoreHome(ctx, my) } catch (p: Preempted) {
                     log(ctx, "+${ms()}ms restore cancelled by a newer tap"); null
                 } catch (t: Throwable) { Result(false, "restore threw $t") }
                 if (r != null) {
