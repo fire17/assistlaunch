@@ -1,0 +1,102 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <queries>
+        <package android:name="moe.shizuku.privileged.api" />
+        <package android:name="ai.inflection.pi" />
+        <package android:name="ai.miromind.app" />
+        <package android:name="ai.mistral.chat" />
+        <package android:name="ai.perplexity.app.android" />
+        <package android:name="ai.x.grok" />
+        <package android:name="app.cogwheel.conduit" />
+        <package android:name="cn.yuewen.ywapp" />
+        <package android:name="co.thewordlab.luzia" />
+        <package android:name="com.accio.android.app" />
+        <package android:name="com.ai.venice" />
+        <package android:name="com.amazon.dee.app" />
+        <package android:name="com.anthropic.claude" />
+        <package android:name="com.app.krutrim.prod" />
+        <package android:name="com.baidu.newapp" />
+        <package android:name="com.brainlogic.zapia" />
+        <package android:name="com.customsolutions.android.alexa" />
+        <package android:name="com.deepseek.chat" />
+        <package android:name="com.facebook.stella" />
+        <package android:name="com.getliner.liner" />
+        <package android:name="com.google.android.apps.bard" />
+        <package android:name="com.google.android.googlequicksearchbox" />
+        <package android:name="com.heytap.speechassist" />
+        <package android:name="com.iflytek.spark" />
+        <package android:name="com.infomaniak.euria" />
+        <package android:name="com.larus.nova" />
+        <package android:name="com.larus.wolf" />
+        <package android:name="com.lenovo.menu_assistant" />
+        <package android:name="com.microsoft.copilot" />
+        <package android:name="com.minimax.ai" />
+        <package android:name="com.miui.voiceassist" />
+        <package android:name="com.moonshot.kimichat" />
+        <package android:name="com.motorola.uxcore" />
+        <package android:name="com.openai.chatgpt" />
+        <package android:name="com.poe.android" />
+        <package android:name="com.samsung.android.bixby.agent" />
+        <package android:name="com.tencent.hunyuan.app.chat" />
+        <package android:name="com.tencent.ima" />
+        <package android:name="com.tongyi.intl" />
+        <package android:name="com.yandex.aliceapp" />
+        <package android:name="com.zhipuai.qingyan" />
+        <package android:name="im.monica.app.monica" />
+        <package android:name="io.github.stardomains3.oxproxion" />
+        <package android:name="io.homeassistant.companion.android" />
+        <package android:name="me.proton.android.lumo" />
+        <package android:name="me.rerere.rikkahub" />
+        <package android:name="notion.id" />
+        <package android:name="org.stypox.dicio" />
+        <package android:name="ru.mail.search.electroscope" />
+        <package android:name="tech.butterfly.app" />
+        <intent>
+            <action android:name="android.intent.action.ASSIST" />
+        </intent>
+        <intent>
+            <action android:name="android.service.voice.VoiceInteractionService" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
+
+    <application
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@style/AppTheme">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTop">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- Target of pinned home-screen shortcuts: launches one assistant, shows no UI. -->
+        <activity
+            android:name=".ShortcutLaunchActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:enabled="true"
+            android:exported="true"
+            android:multiprocess="false"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+    </application>
+</manifest>

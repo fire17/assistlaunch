@@ -1,0 +1,17 @@
+# build output
+build/
+out/
+.gradle/
+.kotlin/
+local.properties
+*.iml
+.idea/
+.DS_Store
+# signing material: NEVER commit (lives in GitHub secrets + the lab's signing/ dir)
+*.jks
+*.keystore
+*.p12
+*.pfx
+keystore.properties
+signing/
+*.apk

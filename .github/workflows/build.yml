@@ -1,0 +1,59 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
+
+      - name: Decode signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.AL_KEYSTORE_B64 }}
+        run: |
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          echo "AL_KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+
+      # Build only. No tests, no lint (those live in test.yml).
+      - name: Assemble release
+        env:
+          AL_KEYSTORE_PASSWORD: ${{ secrets.AL_KEYSTORE_PASSWORD }}
+          AL_KEY_ALIAS: ${{ secrets.AL_KEY_ALIAS }}
+          AL_KEY_PASSWORD: ${{ secrets.AL_KEY_PASSWORD }}
+        run: ./gradlew :assistlaunch:assembleRelease --no-daemon --build-cache --configuration-cache
+
+      - name: Check APK is signed
+        run: |
+          APK=assistlaunch/build/outputs/apk/release/assistlaunch-release.apk
+          test -f "$APK" || { echo "::error::signed APK missing (is signing configured?)"; ls -R assistlaunch/build/outputs/apk; exit 1; }
+          cp "$APK" "assistlaunch-${{ github.run_number }}.apk"
+          sha256sum "assistlaunch-${{ github.run_number }}.apk" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: assistlaunch-apk
+          path: assistlaunch-${{ github.run_number }}.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Clean up key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.jks"
