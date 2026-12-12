@@ -23,7 +23,7 @@ import org.json.JSONObject
  * TODO(write verbs, need Tami's separate OK + an on-phone confirm before they exist):
  *   - `restore`: put back a pending saved default (AssistSwitch.restoreOnStart) after the person taps
  *     Confirm on the phone.
- *   - `trigger`: run switchAndTrigger(<pkg>) for a live repro, again only after an on-phone confirm.
+ *   - `trigger`: run AssistSwitch.request(<pkg>) for a live repro, again only after an on-phone confirm.
  *   No `shell` verb, ever.
  */
 object Link {

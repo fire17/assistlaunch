@@ -33,6 +33,7 @@ object GenieState {
         } else o.put("role_holders", JSONObject.NULL).put("settings", JSONObject.NULL)
             .put("note", "Shizuku not ready: role/settings unreadable")
         o.put("pending_snapshot", AssistSwitch.pendingSnapshot(ctx) ?: JSONObject.NULL)
+        o.put("switch_info", AssistSwitch.infoJson(ctx))
         val list = JSONArray()
         runCatching { AssistantRepository.load(ctx) }.onSuccess { all ->
             all.forEach { a ->
@@ -58,7 +59,12 @@ object GenieState {
         val role = Shell.exec(ctx, "cmd", "role", "get-role-holders", "--user", "0", AssistSwitch.ROLE)
         val vi = Shell.exec(ctx, "dumpsys", "voiceinteraction")
         val text = vi.output
+        // One UI session signals (v4 prep): voice-interaction windows + the top resumed activity.
+        val win = Shell.exec(ctx, "sh", "-c", "dumpsys window windows | grep -E 'Window #|ty=VOICE_INTERACTION|ty=2031|isVisible=|mCurrentFocus'")
+        val top = Shell.exec(ctx, "sh", "-c", "dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity' | head -5")
         return JSONObject().put("ok", true)
+            .put("window_lines", JSONObject().put("exit", win.code).put("out", win.output.take(20_000)))
+            .put("top_activity", JSONObject().put("exit", top.code).put("out", top.output.take(2_000)))
             .put("role_holders", JSONObject().put("exit", role.code).put("out", role.output.take(4000)))
             .put("dumpsys_voiceinteraction", JSONObject().put("exit", vi.code).put("bytes", text.length)
                 .put("truncated", text.length > max).put("out", text.take(max)))

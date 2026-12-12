@@ -2,133 +2,243 @@ package com.fire17.assistlaunch
 
 import android.content.Context
 import org.json.JSONObject
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /**
- * "Act as if X were my default assistant": temporarily give X the ASSISTANT role, fire the
- * SYSTEM assist action (KEYCODE_ASSIST, the same path as a long-press of the assist/side key),
- * wait for the session to end, then put the previous default back and verify it.
+ * "Act as if X were my default assistant", v4 (Tami 17:52 + 17:55):
+ *  - the person picks their REAL ("home") default once in the app; every tap is TEMPORARY and always ends with a
+ *    verified restore to that home default (never to "whatever was there before the tap");
+ *  - ONE serial worker with a "latest request" slot: a new tap (same or another assistant) cancels whatever the
+ *    worker is doing (bind wait, trigger checks, restore) and starts over with the new target;
+ *  - TAP(X): switch the role to X (skip if X holds it), fire the moment X is bound (trigger ladder, the method that
+ *    worked last time first), and as soon as X is SHOWN restore home right away. If restoring turns out to close X's
+ *    session on this phone, that is remembered and later taps wait for the session to close before restoring;
+ *  - no session within ~1.5 s of the last trigger -> restore right away.
  *
- * Recipe and sources: notes/v2-default-switch.md. Every shell call runs as the shell uid via Shizuku.
- * The snapshot of the old values is committed to storage BEFORE anything changes; if the app dies
- * mid-way, [restorePending] (called on every app start) puts them back.
+ * Recipe + sources: notes/v2-default-switch.md. Every shell call runs as the shell uid via Shizuku.
+ * The pending flag is committed BEFORE any change; app start restores it if the app died mid-way.
  */
 object AssistSwitch {
     const val ROLE = "android.app.role.ASSISTANT"
     private const val PREFS = "assist_switch"
     private const val FLAG_DONT_KILL = "1" // RoleManager.MANAGE_HOLDERS_FLAG_DONT_KILL_APP
-    // v3 (Google/Gemini stuck, notes/v2-default-switch.md "Google/Gemini stuck"): these are CAPS, not delays.
-    // We poll every POLL_MS and fire the moment the new holder is bound; the caps only matter when it is slow.
-    // The Google app's VIS (+ its hotword service) can take several seconds to bind cold, so 3 s was too short.
-    private const val APPLY_TIMEOUT_MS = 8_000L
+    private const val APPLY_TIMEOUT_MS = 8_000L   // cap for bind; we fire the moment it is bound
     private const val VERIFY_TIMEOUT_MS = 4_000L
-    private const val SHOW_TIMEOUT_MS = 8_000L
+    private const val CHECK_MS = 1_500L           // per-trigger "did a session appear?" window
     private const val SESSION_CAP_MS = 60_000L
     private const val POLL_MS = 60L
-    // One shell round trip per poll: both settings + only the dumpsys lines we parse (the full Google dump
-    // can be bigger than the shell output cap, and "Active session:" is printed LAST, so it got cut off).
+    private val SETTINGS = listOf("assistant", "voice_interaction_service", "voice_recognition_service")
     private const val PROBE = "settings get secure voice_interaction_service; echo '@@'; settings get secure assistant; " +
         "echo '@@'; dumpsys voiceinteraction | grep -E 'mComponent=|mBound=|Active session:|mShown=|No active implementation'"
-    private val SETTINGS = listOf("assistant", "voice_interaction_service", "voice_recognition_service")
 
-    private val busy = AtomicBoolean(false)
+    /**
+     * Trigger ladder in Tami's/coordinator's order (17:5x). [SRC android-15.0.0_r1 PWM.java] notes:
+     * long-press HOME (keycode 3) reaches launchAssistAction only if config_longPressOnHomeBehavior is ASSIST,
+     * otherwise it may just go HOME; VOICE_ASSIST (intent or key) starts an ACTION_VOICE_ASSIST activity;
+     * `am start -a ASSIST` resolves an activity; KEYCODE_ASSIST -> launchAssistAction (role holder's VIS session).
+     */
+    private val TRIGGERS: List<Pair<String, Array<String>>> = listOf(
+        "longpress HOME" to arrayOf("input", "keyevent", "--longpress", "3"),
+        "am VOICE_ASSIST" to arrayOf("am", "start", "-a", "android.intent.action.VOICE_ASSIST", "-f", "0x10000000"),
+        "am ASSIST" to arrayOf("am", "start", "-a", "android.intent.action.ASSIST", "-f", "0x10000000"),
+        "KEYCODE_VOICE_ASSIST" to arrayOf("input", "keyevent", "KEYCODE_VOICE_ASSIST"),
+        "KEYCODE_ASSIST" to arrayOf("input", "keyevent", "KEYCODE_ASSIST"),
+    )
+
+    /** One request = one tap. target null = "just restore the home default" (app start). */
+    private class Req(val target: String?, val label: String, val gen: Int, val done: (Result) -> Unit)
+    private val slot = AtomicReference<Req?>(null)
+    private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "assist-switch").apply { isDaemon = true } }
+    private val gen = AtomicInteger(0)
+    private val running = AtomicBoolean(false)
     @Volatile private var t0 = 0L
     private fun ms() = System.currentTimeMillis() - t0
 
-    /** Old state. `settings get` prints the literal "null" for an unset key; we keep it raw. */
     data class Snapshot(val role: String, val values: Map<String, String>)
-
     data class Result(val ok: Boolean, val message: String)
+    enum class Outcome { SHOWN, NO_SESSION, CAP, ACTIVITY }
+
+    /** Thrown inside a job's waits when a newer tap arrived. */
+    private class Preempted : RuntimeException()
+    private fun checkGen(my: Int) { if (gen.get() != my) throw Preempted() }
+    private fun nap(my: Int, millis: Long) {
+        val end = System.currentTimeMillis() + millis
+        while (System.currentTimeMillis() < end) { checkGen(my); Thread.sleep(minOf(30L, end - System.currentTimeMillis()).coerceAtLeast(1)) }
+        checkGen(my)
+    }
+
+    val isBusy: Boolean get() = running.get()
+
+    // ---------------------------------------------------------------- home default (the person's REAL default)
+
+    private fun prefs(ctx: Context) = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    /** The chosen real default package; "" = None; null = not chosen yet. */
+    fun homeDefault(ctx: Context): String? = prefs(ctx).let { if (it.getBoolean("home_set", false)) it.getString("home", "") else null }
+
+    fun setHomeDefault(ctx: Context, pkg: String) {
+        // Choosing (or re-choosing) the home default also re-learns whether restore closes a session.
+        prefs(ctx).edit().putBoolean("home_set", true).putString("home", pkg).remove("restore_closes").commit()
+        AppLog.add(ctx, "home default set to '${pkg.ifEmpty { "(none)" }}'")
+    }
+
+    /**
+     * First time: pre-fill the home default from the pending snapshot (if a temp switch is active) or the current
+     * role holder. Runs off the main thread. Returns the home default.
+     */
+    fun ensureHome(ctx: Context): String {
+        homeDefault(ctx)?.let { return it }
+        val p = prefs(ctx)
+        val pkg = if (p.getBoolean("pending", false)) p.getString("role", "") ?: "" else read(ctx).role
+        setHomeDefault(ctx, pkg)
+        return pkg
+    }
+
+    fun lastTrigger(ctx: Context): String? = prefs(ctx).getString("trigger_ok", null)
 
     // ---------------------------------------------------------------- public entry points
 
-    /** Plain system assistant call, no switch: whatever is the default right now. */
-    fun triggerCurrent(ctx: Context): Result {
-        val s = System.currentTimeMillis()
-        val r = sh(ctx, "input", "keyevent", "KEYCODE_ASSIST")
-        log(ctx, "KEYCODE_ASSIST (current default) exit ${r.code} in ${System.currentTimeMillis() - s}ms")
-        return if (r.code == 0) Result(true, "Assist key sent (current default)")
-        else Result(false, "input keyevent failed: ${r.output}")
+    /**
+     * The main entry: queue a tap. Returns at once; [done] runs on the worker thread with the honest result.
+     * A newer request cancels the running one (its waits throw [Preempted]) and replaces any queued one.
+     */
+    fun request(ctx: Context, target: String, label: String, done: (Result) -> Unit) = submit(ctx, target, label, done)
+
+    /** "Trigger my real default": target = the home default. */
+    fun requestHome(ctx: Context, done: (Result) -> Unit) = submit(ctx, "", "My real default", done, home = true)
+
+    /** App start: restore a pending temporary switch (crash recovery), unless a tap is already queued/running. */
+    fun restoreOnStart(ctx: Context, done: (Result) -> Unit) {
+        if (!hasPending(ctx) || running.get() || slot.get() != null) return
+        submit(ctx, null, "Restore pending", done)
     }
 
-    /** The main feature. Blocking (up to ~75 s); call off the main thread. */
-    fun switchAndTrigger(ctx: Context, target: String, label: String): Result {
-        if (!busy.compareAndSet(false, true)) return Result(false, "A switch is already running")
+    private fun submit(ctx: Context, target: String?, label: String, done: (Result) -> Unit, home: Boolean = false) {
+        val app = ctx.applicationContext
+        val g = gen.incrementAndGet()
+        val req = Req(if (home) HOME else target, label, g, done)
+        slot.getAndSet(req)?.done?.invoke(Result(true, "replaced by a newer tap"))
+        worker.execute { drain(app) }
+    }
+
+    private const val HOME = "\u0000home"
+
+    private fun drain(ctx: Context) {
+        val r = slot.getAndSet(null) ?: return
+        if (r.gen != gen.get()) { r.done(Result(true, "replaced by a newer tap")); return }
+        running.set(true)
+        t0 = System.currentTimeMillis()
+        val res = try {
+            if (r.target == null) restoreJob(ctx, r.gen) else job(ctx, r.gen, r.target, r.label)
+        } catch (t: Throwable) { Result(false, t.toString()) } finally { running.set(false) }
+        r.done(res)
+    }
+
+    private fun restoreJob(ctx: Context, my: Int): Result {
+        log(ctx, "=== pending temporary switch found on start: restoring the home default")
+        return try { restoreHome(ctx, my).also { log(ctx, "=== done +${ms()}ms: restore ${if (it.ok) "OK" else "FAILED"}: ${it.message}") } }
+        catch (p: Preempted) { log(ctx, "+${ms()}ms restore preempted by a tap"); Result(true, "replaced by a newer tap") }
+    }
+
+    private fun job(ctx: Context, my: Int, rawTarget: String, label: String): Result {
+        var preempted = false
+        var mustRestore = hasPending(ctx)
+        var shownVia: String? = null
+        var lastTarget = ""
         try {
-            t0 = System.currentTimeMillis()
-            log(ctx, "=== $label ($target): temporary switch start")
-            // A leftover snapshot means an earlier run never finished: restore it first.
-            restorePending(ctx)?.let { if (!it.ok) return Result(false, "Previous restore failed, not switching: ${it.message}") }
-
-            val old = read(ctx)
-            log(ctx, "+${ms()}ms old: role='${old.role}' ${old.values}")
-            if (old.role == target) {
-                log(ctx, "$target is already the default: just triggering")
-                return triggerCurrent(ctx).also { log(ctx, it.message) }
-            }
-            save(ctx, old, target)
-            log(ctx, "+${ms()}ms snapshot saved")
-
-            var triggered = false
-            try {
+            val home = ensureHome(ctx)
+            val target = if (rawTarget == HOME) home else rawTarget
+            lastTarget = target
+            log(ctx, "=== tap #$my $label (${target.ifEmpty { "(none)" }}), home='${home.ifEmpty { "(none)" }}'")
+            if (target.isEmpty()) return Result(false, "Your real default is None: nothing to open. Pick one at the top.")
+            val curRole = readRole(ctx)
+            log(ctx, "+${ms()}ms current role='$curRole'")
+            if (curRole == home && curRole.isNotEmpty()) saveHomeValues(ctx, read(ctx))
+            if (target != home) { savePending(ctx, home, target); mustRestore = true }
+            var isVis = isVisNow(ctx, target)
+            if (curRole != target) {
                 val add = sh(ctx, "cmd", "role", "add-role-holder", "--user", "0", ROLE, target, FLAG_DONT_KILL)
                 log(ctx, "+${ms()}ms add-role-holder $target exit ${add.code} ${add.output.take(200)}")
-                if (add.code != 0) return Result(false, "add-role-holder failed (${add.code}): ${add.output}")
-
-                val vis = awaitApplied(ctx, target)
-                if (vis == null) return Result(false, "switch not applied within ${APPLY_TIMEOUT_MS}ms")
-
-                val t = sh(ctx, "input", "keyevent", "KEYCODE_ASSIST")
-                if (t.code != 0) { log(ctx, "+${ms()}ms KEYCODE_ASSIST FAILED exit ${t.code} ${t.output}"); return Result(false, "trigger failed: ${t.output}") }
-                triggered = true
-                log(ctx, "+${ms()}ms assist fired (KEYCODE_ASSIST)")
-                awaitSessionEnd(ctx, isVis = vis, target = target)
-                return Result(true, "$label was shown as the assistant")
-            } finally {
-                val r = runCatching { restore(ctx, old, target) }.getOrElse { Result(false, "restore threw $it") }
-                if (!triggered) log(ctx, "(restored after a failed step)")
-                AppLog.add(ctx, "=== done +${ms()}ms: restore ${if (r.ok) "OK" else "FAILED"}: ${r.message}")
+                checkGen(my)
+                if (add.code != 0) return Result(false, "Could not make $label the assistant (add-role-holder ${add.code}): ${add.output.take(200)}")
+                isVis = awaitApplied(ctx, my, target)
+                    ?: return Result(false, "$label was not ready within ${APPLY_TIMEOUT_MS / 1000}s")
+            } else log(ctx, "+${ms()}ms $target already holds the role")
+            if (target == home) { clearPending(ctx); mustRestore = false }
+            val baselineTop = topActivity(ctx)
+            val (via, sig) = fireLadder(ctx, my, target, isVis, baselineTop)
+            if (via == null) {
+                log(ctx, "+${ms()}ms NO session from any trigger (each checked ${CHECK_MS}ms)")
+                return Result(false, "$label did NOT appear: no trigger opened it on this phone (see Log).")
             }
+            shownVia = via
+            if (mustRestore && restoreClosesSession(ctx)) {
+                log(ctx, "+${ms()}ms this phone closes the session on restore (learned): waiting for it to close first")
+                val out = awaitClose(ctx, my, target, sig!!, baselineTop)
+                log(ctx, "+${ms()}ms outcome $out")
+            }
+            return Result(true, "$label opened (via $via)")
+        } catch (p: Preempted) {
+            preempted = true
+            log(ctx, "+${ms()}ms cancelled by a newer tap (no restore in between)")
+            return Result(true, "replaced by a newer tap")
         } catch (t: Throwable) {
-            log(ctx, "error: $t")
+            log(ctx, "+${ms()}ms error: $t")
             return Result(false, t.toString())
         } finally {
-            busy.set(false)
+            if (!preempted && mustRestore) {
+                val wasShown = shownVia != null
+                val r = try { restoreHome(ctx, my) } catch (p: Preempted) {
+                    log(ctx, "+${ms()}ms restore cancelled by a newer tap"); null
+                } catch (t: Throwable) { Result(false, "restore threw $t") }
+                if (r != null) {
+                    log(ctx, "=== done +${ms()}ms: restore ${if (r.ok) "OK" else "FAILED"}: ${r.message}")
+                    if (wasShown && r.ok && !restoreClosesSession(ctx)) checkSessionAfterRestore(ctx, lastTarget)
+                }
+            } else if (!preempted) log(ctx, "=== done +${ms()}ms (on the home default)")
         }
     }
 
-    /** Called on app start (and before every switch). Returns null when nothing was pending. */
-    private fun restorePending(ctx: Context): Result? {
-        val p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        if (!p.getBoolean("pending", false)) return null
-        val old = Snapshot(p.getString("role", "") ?: "", SETTINGS.associateWith { p.getString(it, "null") ?: "null" })
-        val target = p.getString("target", "") ?: ""
-        log(ctx, "pending snapshot found (target '$target'): restoring")
-        return restore(ctx, old, target)
+    /** Did restoring the role close the temp assistant's window? Learned once per phone, logged every time. */
+    private fun checkSessionAfterRestore(ctx: Context, target: String) {
+        val w = voiceWindow(ctx); val top = topActivity(ctx); val p = probe(ctx)
+        val alive = w.first || p.hasSession() || (target.isNotEmpty() && top.contains("$target/"))
+        log(ctx, "+${ms()}ms after restore: session ${if (alive) "STILL OPEN" else "GONE"} (window=${w.first}, " +
+            "voiceinteraction session=${p.hasSession()}, top='$top')")
+        if (!alive) {
+            prefs(ctx).edit().putBoolean("restore_closes", true).apply()
+            log(ctx, "+${ms()}ms learned: restoring closes the session here -> next taps restore when the session closes " +
+                "(reset: tap 'My real default' header -> same choice)")
+        }
     }
 
-    /** App-start crash recovery; skipped while a switch is running (it restores itself). */
-    fun restoreOnStart(ctx: Context): Result? {
-        if (!busy.compareAndSet(false, true)) return null
-        t0 = System.currentTimeMillis()
-        try { return restorePending(ctx) } finally { busy.set(false) }
-    }
+    private fun restoreClosesSession(ctx: Context) = prefs(ctx).getBoolean("restore_closes", false)
 
-    val isBusy: Boolean get() = busy.get()
+    fun hasPending(ctx: Context) = prefs(ctx).getBoolean("pending", false)
 
-    /** The saved-but-not-restored snapshot, for the Genie Link `state` verb (read-only). */
+    /** For the Genie Link `state` verb (read-only). */
     fun pendingSnapshot(ctx: Context): JSONObject? {
-        val p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val p = prefs(ctx)
         if (!p.getBoolean("pending", false)) return null
-        val o = JSONObject().put("role", p.getString("role", "")).put("target", p.getString("target", ""))
+        return JSONObject().put("home", p.getString("role", "")).put("target", p.getString("target", ""))
             .put("at", p.getLong("at", 0L))
-        SETTINGS.forEach { o.put(it, p.getString(it, "null")) }
-        return o
     }
 
-    fun hasPending(ctx: Context) = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean("pending", false)
+    fun infoJson(ctx: Context): JSONObject = JSONObject()
+        .put("home_default", homeDefault(ctx) ?: JSONObject.NULL)
+        .put("trigger_ok", lastTrigger(ctx) ?: JSONObject.NULL)
+        .put("restore_closes_session", restoreClosesSession(ctx))
 
     // ---------------------------------------------------------------- steps
+
+    private fun readRole(ctx: Context): String {
+        val role = sh(ctx, "cmd", "role", "get-role-holders", "--user", "0", ROLE)
+        check(role.code == 0) { "get-role-holders failed: ${role.output}" }
+        return role.output.trim().split(';').firstOrNull { it.isNotBlank() } ?: ""
+    }
 
     private fun read(ctx: Context): Snapshot {
         val role = sh(ctx, "cmd", "role", "get-role-holders", "--user", "0", ROLE)
@@ -141,23 +251,26 @@ object AssistSwitch {
         return Snapshot(role.output.trim().split(';').firstOrNull { it.isNotBlank() } ?: "", values)
     }
 
-    private fun save(ctx: Context, s: Snapshot, target: String) {
-        val e = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putBoolean("pending", true).putString("role", s.role).putString("target", target)
-            .putLong("at", System.currentTimeMillis())
-        s.values.forEach { (k, v) -> e.putString(k, v) }
-        check(e.commit()) { "could not write snapshot" }
+    private fun savePending(ctx: Context, home: String, target: String) {
+        check(prefs(ctx).edit().putBoolean("pending", true).putString("role", home).putString("target", target)
+            .putLong("at", System.currentTimeMillis()).commit()) { "could not write snapshot" }
     }
 
-    private fun clearSnapshot(ctx: Context) =
-        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean("pending", false).commit()
+    private fun clearPending(ctx: Context) = prefs(ctx).edit().putBoolean("pending", false).commit()
 
-    /** One poll: (voice_interaction_service, assistant, filtered dumpsys lines). */
+    /** Remembers the home default's settings (seen while it held the role), for the restore fallback. */
+    private fun saveHomeValues(ctx: Context, s: Snapshot) {
+        val e = prefs(ctx).edit().putString("home_vals_for", s.role)
+        s.values.forEach { (k, v) -> e.putString("home_$k", v) }
+        e.apply()
+    }
+
+    private fun isVisNow(ctx: Context, target: String): Boolean =
+        sh(ctx, "settings", "get", "secure", "voice_interaction_service").output.trim().startsWith("$target/")
+
     private data class Probe(val vis: String, val asst: String, val dump: String) {
-        /** impl-level mComponent (2-space indent) and its own "mBound=true mService=" line. */
         fun bound(target: String) = dump.lines().any { it.trimStart().startsWith("mComponent=$target/") } &&
             dump.lines().any { it.trimStart().startsWith("mBound=true mService=") && !it.contains("mService=null") }
-        /** "Active session:" block present with mShown=true after it. */
         fun shown(): Boolean {
             val ls = dump.lines(); val i = ls.indexOfFirst { it.contains("Active session:") }
             return i >= 0 && ls.drop(i + 1).any { it.contains("mShown=true") }
@@ -169,128 +282,151 @@ object AssistSwitch {
     private fun probe(ctx: Context): Probe {
         val r = sh(ctx, "sh", "-c", PROBE)
         val parts = r.output.split("@@")
-        if (parts.size < 3) {
-            // Fallback (sh/grep unavailable?): the old three-call path with the full dump.
-            return Probe(get(ctx, "voice_interaction_service"), get(ctx, "assistant"), sh(ctx, "dumpsys", "voiceinteraction").output)
-        }
+        if (parts.size < 3) return Probe(get(ctx, "voice_interaction_service"), get(ctx, "assistant"), sh(ctx, "dumpsys", "voiceinteraction").output)
         return Probe(parts[0].trim(), parts[1].trim(), parts[2].trim())
     }
 
-    /**
-     * Polls (every [POLL_MS], one shell round trip each) until the RoleObserver in system_server has
-     * rewritten the secure settings for [target] AND the new VIS is bound. Returns true if the target is a
-     * VoiceInteractionService (bound), false if it is an ASSIST-activity assistant, null on timeout.
-     */
-    private fun awaitApplied(ctx: Context, target: String): Boolean? {
+    /** Polls until [target] holds the role and (if it has a VIS) is bound. true = VIS, false = ASSIST activity, null = timeout. */
+    private fun awaitApplied(ctx: Context, my: Int, target: String): Boolean? {
         val start = System.currentTimeMillis()
-        val deadline = start + APPLY_TIMEOUT_MS
-        var appliedLogged = false
+        var applied = false
         var polls = 0
         var last: Probe? = null
-        while (System.currentTimeMillis() < deadline) {
+        while (System.currentTimeMillis() - start < APPLY_TIMEOUT_MS) {
+            checkGen(my)
             val p = probe(ctx); polls++; last = p
             if (p.vis.startsWith("$target/")) {
-                if (!appliedLogged) { appliedLogged = true; log(ctx, "+${ms()}ms switch applied: vis='${p.vis}' assistant='${p.asst}'") }
-                if (p.bound(target)) {
-                    log(ctx, "+${ms()}ms bound: ${p.vis} (${System.currentTimeMillis() - start}ms after add, $polls polls)")
-                    return true
-                }
+                if (!applied) { applied = true; log(ctx, "+${ms()}ms switch applied: vis='${p.vis}'") }
+                if (p.bound(target)) { log(ctx, "+${ms()}ms bound (${System.currentTimeMillis() - start}ms after add, $polls polls)"); return true }
             } else if (p.asst.startsWith("$target/") && (p.vis.isEmpty() || p.vis == "null")) {
-                log(ctx, "+${ms()}ms applied: ASSIST activity ${p.asst} (no VIS)")
-                return false
+                log(ctx, "+${ms()}ms applied: ASSIST activity ${p.asst} (no VIS)"); return false
             }
-            Thread.sleep(POLL_MS)
+            nap(my, POLL_MS)
         }
         log(ctx, "+${ms()}ms TIMEOUT: not bound within ${APPLY_TIMEOUT_MS}ms ($polls polls); last ${last?.brief()}")
         return null
     }
 
-    /** VIS: wait for "Active session ... mShown=true" to appear, then to go away (cap 60 s). */
-    private fun awaitSessionEnd(ctx: Context, isVis: Boolean, target: String) {
-        if (!isVis) {
-            // An ASSIST activity is a normal task; it survives the role change. Give it a moment to start.
-            Thread.sleep(1_500)
-            log(ctx, "+${ms()}ms ASSIST-activity assistant: restoring after 1.5 s")
-            return
+    /** Tries the remembered trigger first, then the ladder; each gets [CHECK_MS] to produce a session signal. */
+    private fun fireLadder(ctx: Context, my: Int, target: String, isVis: Boolean, baselineTop: String): Pair<String?, String?> {
+        val remembered = lastTrigger(ctx)
+        val order = TRIGGERS.sortedBy { if (it.first == remembered) 0 else 1 }
+        for ((i, t) in order.withIndex()) {
+            checkGen(my)
+            val r = sh(ctx, *t.second)
+            log(ctx, "+${ms()}ms trigger ${i + 1}/${order.size} ${t.first}${if (t.first == remembered) " (remembered)" else ""}: exit ${r.code}" +
+                (if (r.output.isNotBlank()) " ${r.output.lines().first().take(160)}" else ""))
+            if (r.code != 0) continue
+            val end = System.currentTimeMillis() + CHECK_MS
+            while (System.currentTimeMillis() < end) {
+                val (sig, detail) = sessionSignal(ctx, target, isVis, baselineTop)
+                if (sig != null) {
+                    log(ctx, "+${ms()}ms SHOWN via ${t.first}: $sig")
+                    if (t.first != remembered) prefs(ctx).edit().putString("trigger_ok", t.first).apply()
+                    return t.first to sig
+                }
+                if (System.currentTimeMillis() + POLL_MS >= end) log(ctx, "+${ms()}ms ${t.first}: nothing in ${CHECK_MS}ms; $detail")
+                nap(my, POLL_MS)
+            }
         }
+        if (remembered != null) prefs(ctx).edit().remove("trigger_ok").apply()
+        return null to null
+    }
+
+    /**
+     * Any sign the assistant is on screen. One UI may not set mShown or may use its own window, so:
+     *  1. dumpsys voiceinteraction: "Active session:" (with or without mShown=true)
+     *  2. dumpsys window windows: a visible TYPE_VOICE_INTERACTION (2031) window
+     *  3. the top resumed activity became the target's (it was not before the trigger)
+     */
+    private fun sessionSignal(ctx: Context, target: String, isVis: Boolean, baselineTop: String): Pair<String?, String> {
+        val p = if (isVis) probe(ctx) else null
+        if (p != null && p.shown()) return "voiceinteraction mShown=true" to p.brief()
+        val w = voiceWindow(ctx)
+        if (w.first) return "window VOICE_INTERACTION visible" to w.second
+        val top = topActivity(ctx)
+        if (top.contains("$target/") && top != baselineTop) return "activity $top" to top
+        if (p != null && p.hasSession()) return "voiceinteraction Active session" to p.brief()
+        return null to "window=[${w.second}] top='$top'${if (p != null) " " + p.brief() else ""}"
+    }
+
+    private fun voiceWindow(ctx: Context): Pair<Boolean, String> {
+        val r = sh(ctx, "sh", "-c", "dumpsys window windows | grep -E 'Window #|ty=VOICE_INTERACTION|ty=2031|VoiceInteractionSession|isVisible='")
+        var inVoice = false
+        var visible = false
+        val raw = StringBuilder()
+        for (l in r.output.lines()) {
+            val t = l.trim()
+            if (t.startsWith("Window #")) { inVoice = t.contains("VoiceInteractionSession"); if (inVoice) raw.append(t.take(160)).append(" | "); continue }
+            if (t.contains("ty=VOICE_INTERACTION") || t.contains("ty=2031")) { inVoice = true; raw.append(t.take(160)).append(" | ") }
+            if (inVoice && t.contains("isVisible=")) { raw.append(t.take(80)).append(" | "); if (t.contains("isVisible=true")) visible = true }
+        }
+        return visible to raw.toString().take(400)
+    }
+
+    private fun topActivity(ctx: Context): String =
+        sh(ctx, "sh", "-c", "dumpsys activity activities | grep -m1 -E 'topResumedActivity|mResumedActivity'").output.trim().take(200)
+
+    /** After a session was seen: wait while any signal holds (cap 60 s). A newer tap preempts this wait. */
+    private fun awaitClose(ctx: Context, my: Int, target: String, firstSig: String, baselineTop: String): Outcome {
         val start = System.currentTimeMillis()
-        var seen = false
-        var sessionObj = false
-        var lastTop = ""
+        var lastSig = firstSig
         while (true) {
             val el = System.currentTimeMillis() - start
-            val p = probe(ctx)
-            val shown = p.shown()
-            if (p.hasSession() && !sessionObj) { sessionObj = true; log(ctx, "+${ms()}ms session object created (shown=$shown)") }
-            if (shown && !seen) { seen = true; log(ctx, "+${ms()}ms session shown (${el}ms after assist)") }
-            if (seen && !shown) {
-                // Gemini (Google app) can hand its VIS session off to its own overlay/activity and hide the session
-                // at once. Restoring then would remove the Google app from the role and may kill it mid-use.
-                // So: while the target still owns the top resumed activity, keep waiting.
-                val top = topActivity(ctx)
-                if (top != lastTop) { lastTop = top; log(ctx, "+${ms()}ms top activity: $top") }
-                if (top.contains("$target/") && el <= SESSION_CAP_MS) { Thread.sleep(300); continue }
-                log(ctx, "+${ms()}ms session ended (${el}ms after assist; ${if (p.hasSession()) "hidden" else "finished"}; top='$top')"); return
-            }
-            if (!seen && el > SHOW_TIMEOUT_MS) {
-                log(ctx, "+${ms()}ms NO session shown within ${SHOW_TIMEOUT_MS}ms: KEYCODE_ASSIST may be handled by One UI itself; last ${p.brief()}")
-                return
-            }
-            if (el > SESSION_CAP_MS) { log(ctx, "+${ms()}ms session still open at the ${SESSION_CAP_MS / 1000}s cap: restoring anyway (this closes it)"); return }
-            Thread.sleep(if (seen) 300 else POLL_MS)
+            val (sig, detail) = sessionSignal(ctx, target, isVisNow(ctx, target), baselineTop)
+            if (sig == null) { log(ctx, "+${ms()}ms session closed (${el}ms open; last via $lastSig) $detail"); return Outcome.SHOWN }
+            if (sig != lastSig) { log(ctx, "+${ms()}ms still open via $sig"); lastSig = sig }
+            if (el > SESSION_CAP_MS) { log(ctx, "+${ms()}ms still open at the ${SESSION_CAP_MS / 1000}s cap: restoring (this closes it)"); return Outcome.CAP }
+            nap(my, 300)
         }
     }
 
-    /** The top resumed activity's component line (empty if unreadable). */
-    private fun topActivity(ctx: Context): String {
-        val r = sh(ctx, "sh", "-c", "dumpsys activity activities | grep -m1 -E 'topResumedActivity|mResumedActivity'")
-        return r.output.trim().take(200)
-    }
-
-    /** Puts [old] back, verifies, retries once, falls back to writing the settings directly. */
-    private fun restore(ctx: Context, old: Snapshot, target: String): Result {
+    /** Puts the HOME default back, verifies, retries once, then falls back to its remembered settings. */
+    private fun restoreHome(ctx: Context, my: Int): Result {
+        val p = prefs(ctx)
+        val home = homeDefault(ctx) ?: p.getString("role", "") ?: ""
+        val temp = p.getString("target", "") ?: ""
         for (attempt in 1..2) {
-            val r = if (old.role.isNotEmpty()) {
-                sh(ctx, "cmd", "role", "add-role-holder", "--user", "0", ROLE, old.role, FLAG_DONT_KILL)
-            } else {
-                sh(ctx, "cmd", "role", "remove-role-holder", "--user", "0", ROLE, target, FLAG_DONT_KILL)
-            }
-            log(ctx, "+${ms()}ms restore #$attempt: role -> '${old.role.ifEmpty { "(none)" }}' exit ${r.code} ${r.output.take(200)}")
-            val v = verify(ctx, old, target)
-            if (v.ok) { clearSnapshot(ctx); log(ctx, "+${ms()}ms verified: ${v.message}"); return v }
+            checkGen(my)
+            val r = if (home.isNotEmpty()) sh(ctx, "cmd", "role", "add-role-holder", "--user", "0", ROLE, home, FLAG_DONT_KILL)
+            else sh(ctx, "cmd", "role", "remove-role-holder", "--user", "0", ROLE, temp, FLAG_DONT_KILL)
+            log(ctx, "+${ms()}ms restore #$attempt: role -> '${home.ifEmpty { "(none)" }}' exit ${r.code} ${r.output.take(200)}")
+            val v = verifyHome(ctx, my, home, temp)
+            if (v.ok) { clearPending(ctx); log(ctx, "+${ms()}ms verified: ${v.message}"); return v }
             log(ctx, "+${ms()}ms verify #$attempt FAILED: ${v.message}")
         }
-        // Role is back but settings differ (or the role step keeps failing): write the old settings directly.
-        for ((k, v) in old.values) {
-            if (k == "voice_recognition_service" && old.role.isNotEmpty()) continue // written by VIMS from the VIS
-            val r = if (v == "null") sh(ctx, "settings", "delete", "secure", k) else sh(ctx, "settings", "put", "secure", k, v)
-            log(ctx, "+${ms()}ms fallback: settings ${k}='$v' exit ${r.code}")
-        }
-        val v = verify(ctx, old, target)
-        if (v.ok) clearSnapshot(ctx)
+        if (p.getString("home_vals_for", null) == home) {
+            for (k in SETTINGS) {
+                if (k == "voice_recognition_service" && home.isNotEmpty()) continue
+                val v = p.getString("home_$k", "null") ?: "null"
+                val r = if (v == "null") sh(ctx, "settings", "delete", "secure", k) else sh(ctx, "settings", "put", "secure", k, v)
+                log(ctx, "+${ms()}ms fallback: settings $k='$v' exit ${r.code}")
+            }
+        } else log(ctx, "+${ms()}ms no remembered settings for '$home': no settings fallback")
+        val v = verifyHome(ctx, my, home, temp)
+        if (v.ok) clearPending(ctx)
         return v
     }
 
-    private fun verify(ctx: Context, old: Snapshot, target: String): Result {
+    private fun verifyHome(ctx: Context, my: Int, home: String, temp: String): Result {
         val deadline = System.currentTimeMillis() + VERIFY_TIMEOUT_MS
         var now: Snapshot? = null
         while (System.currentTimeMillis() < deadline) {
             now = runCatching { read(ctx) }.getOrNull()
-            if (now != null && now.role == old.role &&
-                now.values["assistant"] == old.values["assistant"] &&
-                now.values["voice_interaction_service"] == old.values["voice_interaction_service"]
-            ) return Result(true, "default is back: '${old.role.ifEmpty { "(none)" }}'")
-            // Old default was "none" but the platform re-added its fallback holder on remove (see notes §5).
-            if (now != null && old.role.isEmpty() && now.role.isNotEmpty() && now.role != target)
-                return Result(true, "old default was none; the system put its fallback '${now.role}' in")
-            Thread.sleep(100)
+            if (now != null) {
+                val a = now.values["assistant"] ?: ""; val v = now.values["voice_interaction_service"] ?: ""
+                if (home.isNotEmpty() && now.role == home && (v.startsWith("$home/") || a.startsWith("$home/")))
+                    return Result(true, "home default is back: '$home'")
+                if (home.isEmpty() && now.role.isEmpty()) return Result(true, "home default (none) is back")
+                if (home.isEmpty() && now.role.isNotEmpty() && now.role != temp)
+                    return Result(true, "home was none; the system put its fallback '${now.role}' in")
+            }
+            nap(my, 100)
         }
-        return Result(false, "expected role='${old.role}' ${old.values}, got role='${now?.role}' ${now?.values}")
+        return Result(false, "expected role='$home', got role='${now?.role}' ${now?.values}")
     }
 
     private fun get(ctx: Context, key: String) = sh(ctx, "settings", "get", "secure", key).output.trim()
-
     private fun sh(ctx: Context, vararg argv: String): ShellResult = Shell.exec(ctx, *argv)
-
     private fun log(ctx: Context, msg: String) = AppLog.add(ctx, msg)
 }

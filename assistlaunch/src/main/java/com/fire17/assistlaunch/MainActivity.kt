@@ -68,7 +68,8 @@ class MainActivity : Activity() {
             if (show) refreshLog()
         }
         logText.setOnLongClickListener { AppLog.clear(this); true }
-        findViewById<Button>(R.id.triggerCurrent).setOnClickListener { runSwitch("Trigger current default") { AssistSwitch.triggerCurrent(this) } }
+        findViewById<Button>(R.id.triggerCurrent).setOnClickListener { AssistSwitch.requestHome(this) { r -> report("My real default", r) } }
+        defaultLine.setOnClickListener { pickHome() }
         AppLog.listener = { main.post { if (logScroll.visibility == View.VISIBLE) refreshLog() } }
         genieBtn = findViewById(R.id.genie)
         genieBtn.setOnClickListener { showGenie() }
@@ -176,11 +177,10 @@ class MainActivity : Activity() {
                 .onFailure { toast("Shizuku permission request failed: ${it.message}") }
         }
         if (st == ShizukuState.READY) {
-            // Crash safety: if an earlier switch never restored, put the old default back first.
-            if (AssistSwitch.hasPending(this) && !AssistSwitch.isBusy) runSwitch("Restore pending default") {
-                AssistSwitch.restoreOnStart(this) ?: AssistSwitch.Result(true, "nothing pending or a switch is running")
-            } else readDefault()
-        } else defaultLine.text = "Default assistant: (needs Shizuku to read)"
+            // Crash safety: if an earlier temporary switch never restored, put the home default back first.
+            AssistSwitch.restoreOnStart(this) { r -> report("Restore pending default", r) }
+            readDefault()
+        } else defaultLine.text = "My real default: (needs Shizuku to read)"
     }
 
     /** Tap: act as if [a] were the default assistant (temporary role switch -> system assist -> restore). */
@@ -194,20 +194,44 @@ class MainActivity : Activity() {
             toast("${a.name} can't be a system assistant (no VoiceInteractionService / ASSIST activity). Long-press → Open app.")
             return
         }
-        toast("${a.name}: switching default…")
-        runSwitch(a.name) { AssistSwitch.switchAndTrigger(this, role, a.name) }
+        // Newest tap wins: this cancels whatever the previous tap is still doing.
+        AssistSwitch.request(this, role, a.name) { r -> report(a.name, r) }
     }
 
-    private fun runSwitch(what: String, block: () -> AssistSwitch.Result) {
-        Thread {
-            val r = runCatching(block).getOrElse { AssistSwitch.Result(false, it.toString()) }
-            AppLog.add(this, "$what: ${if (r.ok) "OK" else "FAILED"}: ${r.message}")
+    /** Called on the worker thread with the honest result of one tap. */
+    private fun report(what: String, r: AssistSwitch.Result) {
+        if (r.message == "replaced by a newer tap") return
+        AppLog.add(this, "$what: ${if (r.ok) "OK" else "FAILED"}: ${r.message}")
+        main.post {
+            if (isFinishing) return@post
+            val warn = if (!AssistSwitch.isBusy && AssistSwitch.hasPending(this)) "\n⚠ REAL DEFAULT NOT RESTORED (see Log)" else ""
+            if (!r.ok || warn.isNotEmpty()) toast("$what: ✗ ${r.message}$warn")
+            readDefault()
+        }
+    }
+
+    // ------------------------------------------------------------ "My real default" (home default) picker
+    private fun pickHome() {
+        if (Shell.state(this) != ShizukuState.READY) { toast("Needs Shizuku"); return }
+        val cands = items.filter { it.rolePkg != null }.distinctBy { it.rolePkg }
+        io.execute {
+            val cur = AssistSwitch.homeDefault(this)
+            // Also offer the current role holder even if it isn't in the list (e.g. com.fire17.genie).
+            val extra = runCatching { AssistantRepository.readDefault(this).first }.getOrNull()
             main.post {
-                toast("$what: ${if (r.ok) "✓" else "✗"} ${r.message}" +
-                    if (AssistSwitch.hasPending(this)) "\n⚠ OLD DEFAULT NOT RESTORED (see Log)" else "")
-                readDefault()
+                val pkgs = (cands.map { it.rolePkg!! } + listOfNotNull(cur, extra)).filter { it.isNotEmpty() }.distinct() + ""
+                val names = pkgs.map { p -> if (p.isEmpty()) "None" else (cands.firstOrNull { it.rolePkg == p }?.name ?: p) + if (p == cur) "  ✓" else "" }
+                AlertDialog.Builder(this).setTitle("My real default assistant")
+                    .setItems(names.toTypedArray()) { _, i ->
+                        val pkg = pkgs[i]
+                        AssistSwitch.setHomeDefault(this, pkg)
+                        toast("Real default: ${names[i].removeSuffix("  ✓")}. Taps are temporary and always come back to it.")
+                        // Put the real default in place now (same worker, so it can't race a tap).
+                        AssistSwitch.restoreOnStart(this) { r -> report("Restore real default", r) }
+                        readDefault()
+                    }.show()
             }
-        }.start()
+        }
     }
 
     private fun refreshLog() {
@@ -217,12 +241,18 @@ class MainActivity : Activity() {
 
     private fun readDefault() {
         io.execute {
-            val (pkg, raw) = runCatching { AssistantRepository.readDefault(this) }
-                .getOrElse { null to "error: ${it.message}" }
+            // First run: pre-fill the home default from the current role holder.
+            val home = runCatching { AssistSwitch.ensureHome(this) }.getOrNull()
+            val (pkg, _) = runCatching { AssistantRepository.readDefault(this) }.getOrElse { null to "" }
             main.post {
-                items.forEach { it.isDefault = pkg != null && (it.pkg == pkg || it.rolePkg == pkg) }
-                val name = items.firstOrNull { it.isDefault }?.name ?: pkg
-                defaultLine.text = if (name != null) "Default assistant: $name" else "Default assistant: none ($raw)"
+                items.forEach { it.isDefault = home != null && home.isNotEmpty() && (it.pkg == home || it.rolePkg == home) }
+                val hn = when {
+                    home == null -> "(unknown)"
+                    home.isEmpty() -> "None"
+                    else -> items.firstOrNull { it.isDefault }?.name ?: home
+                }
+                val now = if (pkg != null && pkg != home && !AssistSwitch.isBusy) "  ·  now: $pkg" else ""
+                defaultLine.text = "My real default: $hn  (tap to change)$now"
                 adapter.notifyDataSetChanged()
             }
         }
