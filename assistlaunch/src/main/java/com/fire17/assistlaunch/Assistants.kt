@@ -19,7 +19,10 @@ data class Assistant(
     var isDefault: Boolean = false,
     /** Package that can hold the ASSISTANT role (has a VoiceInteractionService or an ASSIST activity), or null. */
     val rolePkg: String? = null,
-)
+) {
+    /** Top group: can be the system assistant (role switch), or the special Circle to Search entry. */
+    val isSystemAssistant: Boolean get() = rolePkg != null || id == AssistantRepository.CIRCLE_ID
+}
 
 /**
  * Builds the list the way SwitchAI's catalog does (known package -> voice activity), intersected with
@@ -94,7 +97,9 @@ object AssistantRepository {
             out[CIRCLE_ID] = Assistant(CIRCLE_ID, "Google Circle to Search", gsa, icon(pm, gsa), "long-press HOME (no role switch)",
                 listOf(Route("long-press HOME (Shizuku)", true, null, AssistSwitch.CIRCLE_ARGV)), rolePkg = null)
         }
-        return out.values.sortedBy { it.name.lowercase() }
+        // v8 (Tami 18:19): real assistants (can hold the ASSISTANT role, + Circle to Search) pinned on top;
+        // the rest ("Opens the app") below. Alphabetical inside each group.
+        return out.values.sortedWith(compareBy<Assistant>({ if (it.isSystemAssistant) 0 else 1 }, { it.name.lowercase() }))
     }
 
     private const val FLAGS = "0x10000000" // FLAG_ACTIVITY_NEW_TASK

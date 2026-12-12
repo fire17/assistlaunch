@@ -195,7 +195,9 @@ class MainActivity : Activity() {
         }
         val role = a.rolePkg
         if (role == null) {
-            toast("${a.name} can't be a system assistant (no VoiceInteractionService / ASSIST activity). Long-press → Open app.")
+            // v8 (Tami 18:19): never "not available". No assistant role -> best direct launch, no role switch:
+            // catalog voice/assistant activity (Shizuku `am start` if needed) -> ASSIST activity -> the app itself.
+            launch(a)
             return
         }
         // Newest tap wins: this cancels whatever the previous tap is still doing.
@@ -265,8 +267,12 @@ class MainActivity : Activity() {
     private fun launch(a: Assistant) {
         val ready = Shell.state(this) == ShizukuState.READY
         io.execute {
+            val t = System.currentTimeMillis()
             val o = runCatching { Launcher.launch(this, a, ready) }
                 .getOrElse { Launcher.Outcome(false, null, it.toString()) }
+            AppLog.add(this, "=== ${a.name} (${a.pkg}): direct launch, no role switch: " +
+                (if (o.ok) "opened via '${o.route}'" else "FAILED: ${o.error?.replace('\n', ';')}") +
+                " in ${System.currentTimeMillis() - t}ms")
             main.post {
                 if (!o.ok) showError(a, o.error ?: "unknown error")
             }
@@ -334,10 +340,18 @@ class MainActivity : Activity() {
         override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
             val v = convertView ?: layoutInflater.inflate(R.layout.item_assistant, parent, false)
             val a = items[position]
+            val sec = v.findViewById<TextView>(R.id.section)
+            val first = position == 0 || items[position - 1].isSystemAssistant != a.isSystemAssistant
+            sec.visibility = if (first) View.VISIBLE else View.GONE
+            sec.text = if (a.isSystemAssistant) "System assistant" else "Opens the app"
             v.findViewById<ImageView>(R.id.icon).setImageDrawable(a.icon)
             v.findViewById<TextView>(R.id.name).text = a.name
             val shz = if (a.routes.firstOrNull()?.viaShizuku == true) " · Shizuku first" else ""
-            v.findViewById<TextView>(R.id.detail).text = "${a.pkg}\n${a.source}$shz"
+            v.findViewById<TextView>(R.id.detail).text = when {
+                a.id == AssistantRepository.CIRCLE_ID -> "Lens, select on screen · no default switch"
+                a.rolePkg != null -> "${a.pkg}\n${a.source}"
+                else -> "${a.pkg}\nopens ${a.routes.firstOrNull()?.label ?: "the app"}$shz"
+            }
             v.findViewById<View>(R.id.badge).visibility = if (a.isDefault) View.VISIBLE else View.GONE
             return v
         }
