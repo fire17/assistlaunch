@@ -474,18 +474,44 @@ object AssistSwitch {
     private const val CLOSE_POLL_MS = 150L
     private const val CLOSE_CAP_MS = 10 * 60_000L
 
+    private const val OFFSCREEN_MS = 2_000L
+
     /**
-     * v7: the session was shown via voice interaction. Wait (poll [CLOSE_POLL_MS]) until no session signal remains,
-     * cap [CLOSE_CAP_MS]; a newer tap preempts via [nap]. Then the caller restores at once.
+     * v7: the session was shown via voice interaction. Wait (poll [CLOSE_POLL_MS]) until it closes, then the caller
+     * restores at once. A newer tap preempts via [nap]; [CLOSE_CAP_MS] is the last backstop.
+     * v10 (Tami 18:42, Gemini held for 7 min 46 s): One UI can keep reporting mShown=true after the user closed the
+     * assistant. So it is ALSO treated as closed when, for [OFFSCREEN_MS] continuously, neither the target's nor any
+     * Google app activity is on top (our own app / the launcher on top counts as "not on screen") AND no
+     * voice-interaction window is visible. Applies to every voice-session assistant (Gemini, Google, ChatGPT, …).
      */
     private fun awaitClose(ctx: Context, my: Int, target: String, firstSig: String, baselineTop: String, isVis: Boolean): Outcome {
         val start = System.currentTimeMillis()
         var lastSig = firstSig
+        var offSince = 0L
         while (true) {
             val el = System.currentTimeMillis() - start
-            val (sig, detail) = sessionSignal(ctx, target, isVis, baselineTop)
-            if (sig == null) { log(ctx, "+${ms()}ms session closed (${el}ms open; last via $lastSig) $detail"); return Outcome.SHOWN }
+            val p = if (isVis) probe(ctx) else null
+            val w = voiceWindow(ctx)
+            val top = topActivity(ctx)
+            val targetTop = top.contains("$target/") || top.contains("$GSA/")
+            val sig = when {
+                p != null && p.shown() -> "voiceinteraction mShown=true"
+                w.first -> "window VOICE_INTERACTION visible"
+                targetTop && top != baselineTop -> "activity $top"
+                p != null && p.hasSession() -> "voiceinteraction Active session"
+                else -> null
+            }
+            if (sig == null) { log(ctx, "+${ms()}ms session closed (${el}ms open; last via $lastSig) top='$top'"); return Outcome.SHOWN }
             if (sig != lastSig) { log(ctx, "+${ms()}ms still open via $sig"); lastSig = sig }
+            // v10: off-screen rule (mShown can stay true on One UI after the user closed it).
+            if (!targetTop && !w.first) {
+                if (offSince == 0L) offSince = System.currentTimeMillis()
+                else if (System.currentTimeMillis() - offSince >= OFFSCREEN_MS) {
+                    log(ctx, "+${ms()}ms session treated as closed: $target not on screen for ${OFFSCREEN_MS / 1000} s " +
+                        "($sig still reported; top='$top')")
+                    return Outcome.SHOWN
+                }
+            } else offSince = 0L
             if (el > CLOSE_CAP_MS) { log(ctx, "+${ms()}ms still open at the ${CLOSE_CAP_MS / 60_000} min cap: restoring (this closes it)"); return Outcome.CAP }
             nap(my, CLOSE_POLL_MS)
         }
