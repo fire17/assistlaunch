@@ -34,6 +34,20 @@ android {
         targetSdk = 35
         versionCode = runNumber
         versionName = "1.0.$runNumber"
+        // Genie Link: iroh-android ships a native lib; the phone (Fold6) is arm64.
+        ndk { abiFilters += "arm64-v8a" }
+    }
+
+    packaging {
+        resources {
+            excludes += setOf("/META-INF/{AL2.0,LGPL2.1}")
+            // REQUIRED (genie-link-apk skill): iroh-ffi ships JNA desktop binaries inside the AAR.
+            excludes += setOf(
+                "/win32-x86-64/**", "/win32-x86/**",
+                "/darwin-aarch64/**", "/darwin-x86-64/**", "/darwin/**",
+                "/linux-x86-64/**", "/linux-aarch64/**", "/linux-arm/**",
+            )
+        }
     }
 
     compileOptions {
@@ -77,5 +91,7 @@ dependencies {
     implementation("androidx.annotation:annotation:1.9.1")
     implementation("dev.rikka.shizuku:api:13.1.5")
     implementation("dev.rikka.shizuku:provider:13.1.5")
+    implementation("computer.iroh:iroh-android:1.1.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     testImplementation("junit:junit:4.13.2")
 }

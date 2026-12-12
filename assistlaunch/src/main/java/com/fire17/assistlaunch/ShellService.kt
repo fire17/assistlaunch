@@ -44,6 +44,6 @@ class ShellService : IShellService.Stub() {
     }
 
     private companion object {
-        const val MAX_OUT = 64 * 1024
+        const val MAX_OUT = 210_000 // chars; diag needs ~200 KB of dumpsys (binder limit ~1 MB, UTF-16)
     }
 }

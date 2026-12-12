@@ -7,6 +7,7 @@ import android.content.pm.PackageManager
 import android.content.pm.ShortcutInfo
 import android.content.pm.ShortcutManager
 import android.graphics.drawable.Icon
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -69,6 +70,9 @@ class MainActivity : Activity() {
         logText.setOnLongClickListener { AppLog.clear(this); true }
         findViewById<Button>(R.id.triggerCurrent).setOnClickListener { runSwitch("Trigger current default") { AssistSwitch.triggerCurrent(this) } }
         AppLog.listener = { main.post { if (logScroll.visibility == View.VISIBLE) refreshLog() } }
+        genieBtn = findViewById(R.id.genie)
+        genieBtn.setOnClickListener { showGenie() }
+        if (Binding.isBound(this) && LinkService.enabled(this)) Link.start(this)
 
         Shizuku.addBinderReceivedListenerSticky(binderReceived)
         Shizuku.addBinderDeadListener(binderDead)
@@ -80,6 +84,60 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         refreshShizuku(askIfNeeded = false)
+        LinkService.start(this)
+        Link.onChange = { main.post { renderGenieBtn() } }
+        renderGenieBtn()
+    }
+
+    override fun onPause() {
+        Link.onChange = null
+        super.onPause()
+    }
+
+    // ------------------------------------------------------------ Genie Link (pair screen, from Storage Genie)
+    private lateinit var genieBtn: Button
+
+    private fun renderGenieBtn() {
+        genieBtn.text = when {
+            !Binding.isBound(this) -> "Connect my genie"
+            !LinkService.enabled(this) -> "Genie: stopped"
+            Link.online -> "Genie ✓"
+            else -> "Genie…"
+        }
+    }
+
+    private fun showGenie() {
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 7)
+        LinkService.enable(this)
+        Link.start(this)
+        renderGenieBtn()
+        val b = AlertDialog.Builder(this).setTitle("Connect my genie")
+        if (!Binding.isBound(this)) {
+            Binding.freshCodeIfStale(this)
+            val code = Binding.code(this)
+            b.setMessage("Your code: ${code.chunked(3).joinToString(" ")}\n\n" +
+                "Tap \"Share with my genie\" and send it in your own chat with your genie. The code works once, for 30 minutes.\n\n" +
+                "Your genie will be able to READ this app's state and log (no changes). A notification shows while it is connected; tap Stop there to end it.")
+                .setPositiveButton("Share with my genie") { _, _ -> shareLine() }
+                .setNegativeButton(android.R.string.cancel, null)
+        } else {
+            b.setMessage("Connected to ${Binding.genie(this) ?: "your genie"}.\nLink: ${if (Link.online) "online" else "starting…"}" +
+                "\n\nYour genie can read this app's state and log (read-only).")
+                .setPositiveButton(android.R.string.ok, null)
+                .setNeutralButton("Forget my genie") { _, _ ->
+                    AlertDialog.Builder(this).setMessage("Forget your genie? It will no longer be able to connect until you share a new code.")
+                        .setPositiveButton("Forget") { _, _ -> Binding.forget(this); AppLog.add(this, "genie link: forgotten by the user"); renderGenieBtn() }
+                        .setNegativeButton(android.R.string.cancel, null).show()
+                }
+        }
+        b.show()
+    }
+
+    private fun shareLine() {
+        val line = Binding.pairingLine(this)
+        startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain")
+            .putExtra(Intent.EXTRA_TEXT, line), "Share with my genie"))
     }
 
     override fun onDestroy() {
